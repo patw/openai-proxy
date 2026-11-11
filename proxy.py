@@ -313,8 +313,14 @@ def _rewrite_body_model(body: bytes, model: dict, method: str,
                 data["stream_options"] = {"include_usage": True}
 
             new_body = json.dumps(data).encode("utf-8")
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - never fail a request here
+            # Silent before 2026-11-03. A body we cannot rewrite is forwarded
+            # verbatim, so the backend sees it and reports its own parse error while
+            # this proxy logs nothing - which is how a truncated body reached the
+            # engine with no trace of where it was mangled.
+            print(f"[body] could not rewrite the model field ({len(body)} bytes): "
+                  f"{type(exc).__name__}: {exc} - forwarding the body unchanged",
+                  flush=True)
     return new_body, requested_model
 
 
@@ -388,8 +394,11 @@ def _forward_non_streaming(model: dict, method: str, path: str,
             if key.lower() in ("stream-options", "openai-organization", "openai-project"):
                 del fwd_headers[key]
 
+    # flush=True: stdout is a pipe to journald, so an unflushed print can sit in
+    # the buffer for hours. That hid the request log for a whole diagnosis
+    # (2026-11-10) while error paths printed immediately and appeared alone.
     print(f"[{model['name']}] {method} {url}  (requested: '{requested_model}' "
-          f"→ using: '{model['api_model_name']}')")
+          f"→ using: '{model['api_model_name']}')", flush=True)
 
     resp = get_http_client().request(method, url, headers=fwd_headers,
                                      content=new_body,
@@ -399,7 +408,7 @@ def _forward_non_streaming(model: dict, method: str, path: str,
     if resp.status_code >= 400:
         try:
             body_preview = resp.text[:500]
-            print(f"[{model['name']}] ← {resp.status_code}: {body_preview}")
+            print(f"[{model['name']}] ← {resp.status_code}: {body_preview}", flush=True)
         except Exception:
             print(f"[{model['name']}] ← {resp.status_code} (body unreadable)")
 
@@ -450,7 +459,7 @@ def _open_upstream_stream(model: dict, method: str, path: str,
                 del fwd_headers[key]
 
     print(f"[{model['name']}] {method} {url} (stream)  (requested: '{requested_model}' "
-          f"→ using: '{model['api_model_name']}')")
+          f"→ using: '{model['api_model_name']}')", flush=True)
 
     stream_ctx = get_http_client().stream(method, url, headers=fwd_headers,
                                           content=new_body,
@@ -555,13 +564,25 @@ def handle_proxy_request(method: str, path: str, headers: dict, body: bytes):
     3. Capture and record usage.
     4. Return a Flask Response.
     """
-    # ---- Resolve model ----
+    # ---- Parse the body ----
+    # An unreadable body is a *client* error and must say so. Until 2026-11-03 it
+    # fell through as requested_model=None, so every malformed POST answered
+    # "Unknown model: 'None'" - which blames the model for a body problem and cost
+    # an hour of chasing a phantom chunked-encoding bug (chunked was fine all along).
+    if not body:
+        print("[proxy] request body is empty", flush=True)
+        return jsonify({"error": "request body is empty"}), 400
     try:
         req_data = json.loads(body)
-        requested_model = req_data.get("model")
-    except Exception:
-        requested_model = None
+    except (ValueError, TypeError) as exc:
+        print(f"[proxy] unparseable request body ({len(body)} bytes): {exc}", flush=True)
+        return jsonify({"error": f"request body is not valid JSON: {exc}"}), 400
+    if not isinstance(req_data, dict):
+        print("[proxy] request body is not a JSON object", flush=True)
+        return jsonify({"error": "request body must be a JSON object"}), 400
+    requested_model = req_data.get("model")
 
+    # ---- Resolve model ----
     model = resolve_model(requested_model)
     if model is None:
         return jsonify({"error": f"Unknown model: '{requested_model}'"}), 400
@@ -569,11 +590,7 @@ def handle_proxy_request(method: str, path: str, headers: dict, body: bytes):
     if not model.get("enabled", True):
         return jsonify({"error": f"Model '{requested_model}' is disabled."}), 400
 
-    is_streaming = False
-    try:
-        is_streaming = json.loads(body).get("stream", False)
-    except Exception:
-        pass
+    is_streaming = bool(req_data.get("stream", False))
 
     settings = get_settings()
     if path == "/v1/chat/completions" and api_format(model) != "chat_completions":
@@ -585,22 +602,30 @@ def handle_proxy_request(method: str, path: str, headers: dict, body: bytes):
     # ---- Determine fallback ----
     primary = model
     fallback = None
-    primary_label = None
-    fallback_label = None
-
-    tags = primary.get("tags", [])
-    if "fast" in tags:
-        primary_label = "fast"
-        fallback = get_model_by_tag("smart")
-        fallback_label = "smart"
-    elif "smart" in tags:
-        primary_label = "smart"
-        fallback = get_model_by_tag("fast")
-        fallback_label = "fast"
-
-    # Don't fallback to the same model
-    if fallback and fallback["name"] == primary["name"]:
-        fallback = None
+    # No automatic `fast` <-> `smart` failover (removed 2026-11-10).
+    #
+    # The pairing retried a 429/5xx on the other tag with the same body. In an
+    # agent harness that inverts the cost model: a long chat is 90%+ cached input
+    # on the primary, so the first fallback pays full input price on a route that
+    # has never seen the history, and when the client retries the primary -- the
+    # failure was transient -- the primary's prefix cache is invalidated too, so
+    # the same history is billed at full price twice. Any tool result big enough
+    # to move past the cache threshold makes that the common case, not the edge.
+    #
+    # A model may still opt in explicitly by naming another model in its
+    # `fallback` field. That is a deliberate choice, so there is no capability
+    # guessing: the fallback gets the request as-is (native adapters translate
+    # images into their own format). If it refuses, the error below names both
+    # routes instead of relaying the fallback's verdict as the caller's fault.
+    # Nothing sets the field today, so 429/5xx reaches the client with its real
+    # status (and Retry-After) and the client's own retry does the work -- which
+    # is what Pengy, the OpenAI SDK and most agents implement.
+    explicit = (primary.get("fallback") or "").strip()
+    if explicit and explicit != primary["name"]:
+        fallback = get_model(explicit)
+        if fallback is None:
+            print(f"[fallback] '{primary['name']}' names an unknown fallback "
+                  f"'{explicit}'; ignoring it", flush=True)
 
     # ---- Forward to primary ----
     resp, usage, duration, error = _attempt_forward(
@@ -624,6 +649,37 @@ def handle_proxy_request(method: str, path: str, headers: dict, body: bytes):
             # Both failed — pass through whichever upstream response we have,
             # preferring the fallback's (it is the more recent attempt).
             return _build_error_response(error, resp or primary_resp)
+        if resp is not None and resp.status_code >= 400:
+            # The fallback answered with a non-retryable status. That is the
+            # *fallback's* verdict on a request it was never picked for, not the
+            # client's error: reporting it verbatim told the caller its request
+            # was bad ("400 Invalid image or video input") when the route it
+            # asked for had merely been busy (measured 2026-11-10). Keep the
+            # primary's status so client backoff still sees 429/5xx.
+            detail = resp.get_data(as_text=True)[:300]
+            status = primary_resp.status_code if primary_resp is not None else 502
+            # The upstream's own words beat "HTTP 429" in a message a human reads.
+            primary_detail = ""
+            if primary_resp is not None:
+                try:
+                    primary_detail = (json.loads(primary_resp.get_data(as_text=True))
+                                      .get("error") or {}).get("message") or ""
+                except (ValueError, AttributeError):
+                    primary_detail = primary_resp.get_data(as_text=True)[:200]
+            print(f"[fallback] '{fallback['name']}' also failed "
+                  f"(HTTP {resp.status_code}): {detail}", flush=True)
+            headers = {"Content-Type": "application/json"}
+            if primary_resp is not None and primary_resp.headers.get("Retry-After"):
+                headers["Retry-After"] = primary_resp.headers["Retry-After"]
+            return Response(json.dumps({"error": {
+                "message": (f"Primary '{primary['name']}' failed ({error}"
+                            + (f": {primary_detail}" if primary_detail else "")
+                            + f"); fallback '{fallback['name']}' answered HTTP "
+                              f"{resp.status_code}: {detail}"),
+                "type": "proxy_error",
+                "primary_status": primary_resp.status_code if primary_resp is not None else None,
+                "fallback_status": resp.status_code,
+            }}), status=status, headers=headers)
         # Fallback succeeded — record usage under the fallback model
         record_usage_for_model(fallback, usage, duration, settings)
         return resp

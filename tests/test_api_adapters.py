@@ -10,12 +10,12 @@ from models_config import save_model
 from storage import get_usage_db
 
 
-def make_model(name, fmt, tag=""):
+def make_model(name, fmt, tag="", fallback=None):
     save_model({"name": name, "display_name": name, "provider": "test", "type": "remote",
                 "tags": [tag] if tag else [], "base_url": f"https://{name}.test/v1", "api_key": "secret",
                 "api_model_name": f"upstream-{name}", "api_format": fmt,
                 "input_price_per_million": 1.0, "output_price_per_million": 2.0,
-                "cached_price_per_million": 0.1, "enabled": True})
+                "cached_price_per_million": 0.1, "enabled": True, "fallback": fallback})
 
 
 class FakeResponse:
@@ -158,7 +158,9 @@ def test_anthropic_tool_round_trip(client, monkeypatch):
 
 
 def test_mixed_format_fallback(client, monkeypatch):
-    make_model("primary", "openai_responses", "fast")
+    # Opt-in, not tag-paired: `fallback` names the model explicitly (the
+    # fast<->smart pairing was removed 2026-11-10 for cache-cost reasons).
+    make_model("primary", "openai_responses", "fast", fallback="backup")
     make_model("backup", "anthropic_messages", "smart")
     fake = FakeClient([FakeResponse(503, {"error": "unavailable"}), FakeResponse(200, anthropic_payload())])
     monkeypatch.setattr(proxy, "get_http_client", lambda: fake)
@@ -677,7 +679,9 @@ def test_anthropic_detail_is_explicit_error(client, monkeypatch):
 
 
 def test_mixed_image_fallback_retranslates_original(client, monkeypatch):
-    make_model('primary', 'openai_responses', 'fast')
+    # An opted-in fallback gets image requests too: native adapters translate
+    # them, so nothing is guessed about the fallback's capabilities.
+    make_model('primary', 'openai_responses', 'fast', fallback='backup')
     make_model('backup', 'anthropic_messages', 'smart')
     fake = FakeClient([FakeResponse(503, {'error': 'unavailable'}),
                        FakeResponse(200, anthropic_payload())])

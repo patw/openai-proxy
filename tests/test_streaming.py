@@ -70,13 +70,20 @@ def _make_fake_client(routes, record=None):
     return _FakeClient
 
 
-def _save(name, tag, base_url):
+def _save(name, tag, base_url, fallback=None):
+    """Save a test model. *fallback* names another model explicitly.
+
+    Tags no longer imply a fallback (removed 2026-11-10: a tag pairing retried
+    the same body on a route that had never seen the history, paying full input
+    price twice once the client retried the primary).
+    """
     save_model({
         "name": name, "display_name": name, "provider": "test",
         "type": "remote", "tags": [tag] if tag else [],
         "base_url": base_url, "api_key": "k", "api_model_name": name,
         "input_price_per_million": 1.0, "output_price_per_million": 2.0,
         "cached_price_per_million": 0.0, "enabled": True,
+        "fallback": fallback,
     })
 
 
@@ -134,7 +141,7 @@ def test_streaming_error_surfaced(client, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_streaming_fallback(client, monkeypatch):
-    _save("fast-model", "fast", "https://fast.test")
+    _save("fast-model", "fast", "https://fast.test", fallback="smart-model")
     _save("smart-model", "smart", "https://smart.test")
     smart_lines = [
         'data: {"choices":[{"delta":{"content":"fallback-ok"}}]}',
@@ -181,7 +188,7 @@ def test_retryable_status_passed_through_without_fallback(client, monkeypatch):
 
 def test_both_models_failing_surfaces_upstream_status(client, monkeypatch):
     """When primary and fallback both fail, keep the real upstream status."""
-    _save("fast-model", "fast", "https://fast.test")
+    _save("fast-model", "fast", "https://fast.test", fallback="smart-model")
     _save("smart-model", "smart", "https://smart.test")
     monkeypatch.setattr(proxy.httpx, "Client", _make_fake_client({
         "fast.test": (500, ['{"error":"primary boom"}']),
@@ -336,7 +343,7 @@ def test_non_streaming_429_passed_through(client, monkeypatch):
 
 
 def test_non_streaming_fallback_still_works(client, monkeypatch):
-    _save("fast-model", "fast", "https://fast.test")
+    _save("fast-model", "fast", "https://fast.test", fallback="smart-model")
     _save("smart-model", "smart", "https://smart.test")
     monkeypatch.setattr(proxy.httpx, "Client", _make_fake_sync_client({
         "fast.test": (500, {"error": "boom"}),
