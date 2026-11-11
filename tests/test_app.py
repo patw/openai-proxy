@@ -380,3 +380,50 @@ class TestReportingTotals:
         assert payload["lifetime"]["cached_tokens"] == 50
         assert payload["daily_totals"]["input_tokens"] == 50  # non-cached
         assert payload["daily_totals"]["cached_pct"] == 38
+
+
+class TestBodyErrors:
+    """A bad body must blame the body, not invent an unknown model.
+
+    Regression guard for 2026-11-03: `handle_proxy_request` parsed the body inside a
+    bare `except` and set requested_model=None, so every unparseable POST answered
+    `Unknown model: 'None'` - a message that points at the model list for what is
+    actually a request-body problem.
+    """
+
+    def test_malformed_json_blames_the_body(self, client):
+        r = client.post("/v1/chat/completions", data='{"model":"local",',
+                        content_type="application/json")
+        assert r.status_code == 400
+        msg = r.get_json()["error"]
+        assert "not valid JSON" in msg
+        assert "Unknown model" not in msg
+
+    def test_empty_body_says_empty(self, client):
+        r = client.post("/v1/chat/completions", data=b"",
+                        content_type="application/json")
+        assert r.status_code == 400
+        assert r.get_json()["error"] == "request body is empty"
+
+    def test_non_object_json_is_rejected(self, client):
+        r = client.post("/v1/chat/completions", data="[1, 2]",
+                        content_type="application/json")
+        assert r.status_code == 400
+        assert "must be a JSON object" in r.get_json()["error"]
+
+    def test_genuine_unknown_model_still_says_unknown_model(self, client):
+        """Negative control: the body checks must not mask a real bad model."""
+        r = client.post("/v1/chat/completions",
+                        data=json.dumps({"model": "nope", "messages": []}),
+                        content_type="application/json")
+        assert r.status_code == 400
+        assert r.get_json()["error"] == "Unknown model: 'nope'"
+
+    def test_rewrite_reports_rather_than_swallows(self, capsys):
+        """A body we cannot rewrite must be logged, then forwarded unchanged."""
+        from proxy import _rewrite_body_model
+        body = b"not json at all"
+        out, requested = _rewrite_body_model(body, {"api_model_name": "x"}, "POST")
+        assert out == body                      # forwarded verbatim, not dropped
+        assert requested == "?"                 # unchanged fallback
+        assert "could not rewrite the model field" in capsys.readouterr().out

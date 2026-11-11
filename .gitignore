@@ -5,3 +5,6 @@ __pycache__/
 .pytest_cache/
 static/charts/
 venv/
+
+# Claude Code local permissions (machine-specific, never shared)
+.claude/

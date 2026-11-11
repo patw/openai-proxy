@@ -124,8 +124,11 @@
         <label for="api_model_name" class="form-label">API Model Name <span class="text-danger">*</span></label>
         <input type="text" class="form-control" id="api_model_name" name="api_model_name"
                value="{{ model.api_model_name if model else '' }}"
-               placeholder="accounts/fireworks/models/deepseek-v4-pro">
-        <div class="form-text">The model name sent to the backend (the proxy rewrites to this).</div>
+               placeholder="accounts/fireworks/routers/deepseek-flash-latest">
+        <div class="form-text">The model name sent to the backend (the proxy rewrites to this).
+            Prefer Fireworks' <code>routers/&lt;family&gt;-latest</code> alias over a dated
+            build such as <code>deepseek-v4-flash-0731</code> — a dated id pins you to one
+            snapshot and needs editing every time Fireworks ships a new one.</div>
     </div>
 
     <!-- Pricing (remote only) -->

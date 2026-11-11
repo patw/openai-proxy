@@ -139,7 +139,7 @@ curl http://localhost:8086/v1/chat/completions \
 curl http://localhost:8086/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "deepseek-v4-flash",
+    "model": "deepseek-flash-latest",
     "messages": [{"role": "user", "content": "Hello!"}]
   }'
 
