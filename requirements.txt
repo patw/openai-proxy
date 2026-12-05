@@ -1,7 +1,12 @@
-flask
-httpx
-python-dotenv
-moofile
-matplotlib
-pytest
-waitress
+# Pinned to the latest stable releases (sweep, 2026-12-05).
+# Runtime deps only — pytest is below, a dev/test tool, never required in production.
+flask==3.1.3
+httpx==0.29.0
+python-dotenv==1.2.4
+moofile==1.3.0
+matplotlib==3.11.2
+waitress==3.0.2
+
+# Test-only; not needed by the deployed service. Keep in the same file because
+# the suite is run from a venv built with -r requirements.txt.
+pytest==9.2.0
