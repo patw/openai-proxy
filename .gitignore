@@ -8,3 +8,6 @@ venv/
 
 # Claude Code local permissions (machine-specific, never shared)
 .claude/
+
+# runtime output from maintenance/ scripts
+logs/

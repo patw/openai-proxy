@@ -1,6 +1,14 @@
 """
 Proxy forwarding logic — sends requests to the real backend, captures usage,
-and implements automatic fallback between fast ↔ smart models.
+and falls back only to a model's explicitly configured ``fallback``.
+
+Upstream content encoding: never advertise zstd upstream (see
+``_build_forward_headers``). Some backends sit behind a CDN that compresses a
+zstd-negotiated response but omits ``Content-Encoding``, so the body arrives as
+bare zstd frames. A client that then hands those bytes to ``json.loads`` dies
+with a UnicodeDecodeError, which turn handlers tend to swallow as an empty
+answer. Asking only for ``gzip, deflate`` keeps every response decodable and
+correctly labelled.
 """
 
 import atexit
@@ -336,7 +344,7 @@ def _build_forward_headers(headers: dict, model: dict, method: str) -> dict:
     for k, v in headers.items():
         kl = k.lower()
         if kl in ("host", "content-length", "transfer-encoding", "connection",
-                  "authorization"):
+                  "authorization", "accept-encoding"):
             continue
         fwd_headers[k] = v
 
@@ -351,6 +359,11 @@ def _build_forward_headers(headers: dict, model: dict, method: str) -> dict:
     # Ensure Content-Type is set for POST requests
     if method == "POST" and "content-type" not in {k.lower() for k in fwd_headers}:
         fwd_headers["Content-Type"] = "application/json"
+
+    # Ask only for encodings we can always decode, whatever the client negotiated
+    # (see the module note). httpx builds that advertise zstd make this necessary:
+    # an unlabelled zstd body forwarded to them is unparseable JSON.
+    fwd_headers["accept-encoding"] = "gzip, deflate"
 
     fwd_headers["host"] = urlparse(model["base_url"]).netloc
     if api_format(model) == "anthropic_messages" and method == "POST":
@@ -560,7 +573,7 @@ def handle_proxy_request(method: str, path: str, headers: dict, body: bytes):
     Full proxy request handler.
 
     1. Resolve the requested model to a backend config.
-    2. Forward the request (with fallback for fast↔smart).
+    2. Forward the request (to the model's explicit fallback if one is set).
     3. Capture and record usage.
     4. Return a Flask Response.
     """
