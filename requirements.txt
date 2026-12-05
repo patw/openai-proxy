@@ -4,6 +4,10 @@ flask==3.1.3
 httpx==0.29.0
 python-dotenv==1.2.4
 moofile==1.3.0
+# NOTE — behorouter (Celeron N5105, no AVX): the native moofile wheel SIGILLs
+# at import there. Deployed on that box with the py3-none-any pure-Python
+# wheel (fetch its files.pythonhosted.org URL from PyPI and pip install that).
+# Boxes with AVX should install the native wheel.
 matplotlib==3.11.2
 waitress==3.0.2
 
