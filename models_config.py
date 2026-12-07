@@ -30,12 +30,8 @@ def get_model_by_tag(tag: str) -> Optional[dict]:
     if tag not in ALL_TAGS:
         return None
     with get_models_db() as db:
-        # moofile doesn't support $in on array fields directly,
-        # so we scan enabled models and check tags in Python.
-        for m in db.find({"enabled": True}).to_list():
-            if tag in m.get("tags", []):
-                return m
-        return None
+        # Array-aware filter: matches models whose "tags" list contains tag.
+        return db.find_one({"enabled": True, "tags": tag})
 
 
 def save_model(data: dict) -> dict:
@@ -62,11 +58,12 @@ def save_model(data: dict) -> dict:
         old_tag = next((t for t in old_tags if t in ALL_TAGS), None)
 
         if new_tag and new_tag != old_tag:
-            # Clear this tag from any other model that holds it
-            for m in db.find({"enabled": True}).to_list():
-                if m["name"] != name and new_tag in m.get("tags", []):
-                    new_tags = [t for t in m["tags"] if t != new_tag]
-                    db.update_one({"name": m["name"]}, set={"tags": new_tags})
+            # Clear this tag from any other model that holds it — one
+            # store-side call (array-aware filter + $pull), no scan.
+            db.update_many(
+                {"tags": new_tag, "name": {"$ne": name}},
+                pull={"tags": new_tag},
+            )
 
         # ---------- Insert or update ----------
         if existing:

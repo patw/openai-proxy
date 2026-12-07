@@ -107,8 +107,10 @@ def _close_pool() -> None:
 #   enabled                  bool
 
 def get_models_db() -> Collection:
-    # NOTE: "tags" is a list field — moofile can't index list values,
-    # so we only index "name" and filter tags in Python.
+    # NOTE: "tags" is a list field.  moofile matches array elements in
+    # filters directly ({"tags": "fast"} finds models tagged fast), so tag
+    # lookups are store-side queries — no Python filtering, and no separate
+    # index needed at this scale.
     return _open("models.bson", indexes=["name"])
 
 

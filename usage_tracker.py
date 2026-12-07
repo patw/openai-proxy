@@ -87,38 +87,35 @@ def record_usage(
     cost: float,
     duration_seconds: float = 0.0,
 ):
-    """Upsert the daily usage record for a model, accumulating values."""
+    """Upsert the daily usage record for a model, accumulating values.
+
+    One atomic upsert replaces the old find-then-insert-or-update (two round
+    trips, and a race between the check and the write).  ``date`` and the
+    model metadata ride along via ``set`` so an inserted record carries
+    them, exactly as the old insert path did.
+    """
     today = date.today().isoformat()
     record_id = f"{today}:{model_name}"
 
     with get_usage_db() as db:
-        existing = db.find_one({"_id": record_id})
-        if existing:
-            db.update_one(
-                {"_id": record_id},
-                inc={
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens,
-                    "cached_tokens": cached_tokens,
-                    "cost": cost,
-                    "requests": 1,
-                    "duration_seconds": duration_seconds,
-                },
-            )
-        else:
-            db.insert({
-                "_id": record_id,
+        db.update_one(
+            {"_id": record_id},
+            set={
                 "date": today,
                 "model_name": model_name,
                 "model_display": model_display,
                 "model_type": model_type,
+            },
+            inc={
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
                 "cached_tokens": cached_tokens,
                 "cost": cost,
                 "requests": 1,
                 "duration_seconds": duration_seconds,
-            })
+            },
+            upsert=True,
+        )
 
     # Compact monthly when dead records exceed 30%
     if date.today().day == 1:
