@@ -446,4 +446,12 @@ if __name__ == "__main__":
     print(f"Web UI:  http://{BIND_HOST}:{PROXY_PORT}/")
     print(f"Proxy:   http://{BIND_HOST}:{PROXY_PORT}/v1/chat/completions")
     print(f"Threads: {PROXY_THREADS} concurrent requests")
+    # One idempotent pass over usage records written before the week/month
+    # keys existed (0 documents on an already-migrated collection). Done here
+    # rather than at import time so the test suite never touches a database.
+    from usage_tracker import backfill_usage_keys
+
+    migrated = backfill_usage_keys()
+    if migrated:
+        print(f"Backfilled week/month keys on {migrated} usage record(s)")
     waitress.serve(app, host=BIND_HOST, port=PROXY_PORT, threads=PROXY_THREADS)

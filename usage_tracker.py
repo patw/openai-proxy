@@ -9,7 +9,31 @@ Handles multiple provider response formats gracefully:
 
 import json
 from datetime import date
+from functools import lru_cache
 from storage import get_usage_db
+
+
+# ---------------------------------------------------------------------------
+# Derived day keys (week / month), stored at write time
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=8)
+def _day_keys(day: str) -> tuple[str, str]:
+    """``(week, month)`` keys for an ISO date string.
+
+    The one place these are computed: :func:`record_usage` stores them on every
+    upsert and :func:`backfill_usage_keys` fills them in for older records, so
+    the writer and the migration cannot drift apart. Cached per day because
+    the writer runs on every proxied request and a strftime per request is
+    pure overhead.
+
+    ``%Y-W%W`` is deliberately the key the weekly report used to compute at
+    read time, bit for bit (Monday-based weeks; days before the first Monday
+    of a year land in week 00), so grouping by the stored field reproduces the
+    old numbers exactly.
+    """
+    d = date.fromisoformat(day)
+    return d.strftime("%Y-W%W"), day[:7]
 
 
 # ---------------------------------------------------------------------------
@@ -96,12 +120,19 @@ def record_usage(
     """
     today = date.today().isoformat()
     record_id = f"{today}:{model_name}"
+    week, month = _day_keys(today)
 
     with get_usage_db() as db:
         db.update_one(
             {"_id": record_id},
             set={
                 "date": today,
+                # Derived keys, written here so the weekly/monthly reports are
+                # a plain group() instead of a per-document date parse. set=
+                # makes every write self-healing if an older record is missing
+                # them; backfill_usage_keys() covers the rest.
+                "week": week,
+                "month": month,
                 "model_name": model_name,
                 "model_display": model_display,
                 "model_type": model_type,
@@ -120,6 +151,30 @@ def record_usage(
     # Compact monthly when dead records exceed 30%
     if date.today().day == 1:
         _maybe_compact("usage")
+
+
+def backfill_usage_keys() -> int:
+    """Set ``week``/``month`` on usage records that predate the fields.
+
+    Idempotent: returns the number of documents updated, 0 on an already
+    migrated or empty collection, so it is safe to run on every startup and
+    from the command line (``python usage_tracker.py --backfill``). Same shape
+    as BotTalk's ``backfill_modified_at``.
+
+    A record with no ``date`` is left alone — it cannot be keyed, and the
+    reports filter on ``date`` anyway.
+    """
+    with get_usage_db() as db:
+        stale = db.find({"week": {"$exists": False}}).to_list()
+        migrated = 0
+        for r in stale:
+            day = r.get("date")
+            if not day:
+                continue
+            week, month = _day_keys(day)
+            db.update_one({"_id": r["_id"]}, set={"week": week, "month": month})
+            migrated += 1
+    return migrated
 
 
 def _maybe_compact(collection_name: str):
@@ -143,3 +198,17 @@ def _maybe_compact(collection_name: str):
                 db.compact()
     except Exception as e:
         print(f"[moofile] Compaction failed for {collection_name}: {e}")
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Usage tracker maintenance.")
+    parser.add_argument(
+        "--backfill",
+        action="store_true",
+        help="set week/month on usage records that lack them (idempotent)",
+    )
+    args = parser.parse_args()
+    if args.backfill:
+        print(f"backfilled week/month on {backfill_usage_keys()} usage record(s)")

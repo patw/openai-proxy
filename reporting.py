@@ -8,7 +8,7 @@ generates matplotlib bar charts as PNGs.
 import io
 import base64
 from datetime import date, timedelta
-from collections import defaultdict
+from moofile import sum as moo_sum
 
 import matplotlib
 matplotlib.use("Agg")
@@ -18,6 +18,38 @@ import matplotlib.ticker as ticker
 from storage import get_usage_db
 
 
+# Every usage row carries the same five counters. One tuple of accumulators
+# shared by all the report queries, so a new counter is added in one place.
+_USAGE_AGG = (
+    moo_sum("cost"),
+    moo_sum("input_tokens"),
+    moo_sum("output_tokens"),
+    moo_sum("cached_tokens"),
+    moo_sum("requests"),
+)
+
+
+def _report_row(row: dict, key_field: str, key_name: str) -> dict:
+    """Shape one aggregate row into a report row.
+
+    ``input_tokens`` in the DB *includes* cached tokens; the reports expose the
+    non-cached (fresh, fully-priced) subset as ``input_tokens`` and keep the
+    raw total as ``total_input_tokens``. Row arithmetic (ratios, per-request
+    cost) stays in Python — see ``_enrich_row``.
+    """
+    total_input = row.get("sum_input_tokens", 0)
+    cached = row.get("sum_cached_tokens", 0)
+    return {
+        key_name: row[key_field],
+        "cost": round(row.get("sum_cost", 0.0), 6),
+        "input_tokens": max(total_input - cached, 0),
+        "output_tokens": row.get("sum_output_tokens", 0),
+        "cached_tokens": cached,
+        "requests": row.get("sum_requests", 0),
+        "total_input_tokens": total_input,
+    }
+
+
 def get_daily_usage(days: int = 30) -> list:
     """
     Return daily usage summaries for the last N days.
@@ -25,131 +57,107 @@ def get_daily_usage(days: int = 30) -> list:
     Each row: {date, cost, input_tokens (non-cached), output_tokens,
                cached_tokens, total_input_tokens, requests}
 
-    .. note::
-        ``input_tokens`` is *non-cached* input (total prompt tokens minus
-        cached).  ``total_input_tokens`` holds the raw API value including
-        cached.  The reporting UI uses ``input_tokens`` so the billable
-        breakdown is immediately clear: fresh input + cached + output.
+    Grouped in the store: the old version fetched every record in the window
+    and accumulated a defaultdict, which is the same answer with more decode.
     """
     cutoff = (date.today() - timedelta(days=days)).isoformat()
     with get_usage_db() as db:
-        records = db.find({"date": {"$gte": cutoff}}).sort("date").to_list()
-
-    # Aggregate by date
-    by_date = defaultdict(lambda: {
-        "cost": 0.0, "input_tokens": 0, "output_tokens": 0,
-        "cached_tokens": 0, "requests": 0
-    })
-    for r in records:
-        d = r["date"]
-        by_date[d]["cost"] += r.get("cost", 0)
-        by_date[d]["input_tokens"] += r.get("input_tokens", 0)
-        by_date[d]["output_tokens"] += r.get("output_tokens", 0)
-        by_date[d]["cached_tokens"] += r.get("cached_tokens", 0)
-        by_date[d]["requests"] += r.get("requests", 0)
-
-    result = []
-    for dt in sorted(by_date.keys()):
-        row = {"date": dt, **by_date[dt]}
-        row["cost"] = round(row["cost"], 6)
-        # Store total before we overwrite input_tokens
-        total = row["input_tokens"]
-        # input_tokens in the DB includes cached — expose non-cached instead
-        row["input_tokens"] = max(total - row["cached_tokens"], 0)
-        row["total_input_tokens"] = total
-        result.append(row)
-    return result
+        rows = (
+            db.find({"date": {"$gte": cutoff}})
+            .group("date")
+            .agg(*_USAGE_AGG)
+            .sort("date")
+            .to_list()
+        )
+    return [_report_row(r, "date", "date") for r in rows]
 
 
 def get_weekly_summary(days: int = 91) -> list:
-    """Aggregate cost by ISO week. Returns [{week, cost, …}, …]."""
+    """Aggregate cost by ISO week. Returns [{week, cost, …}, …].
+
+    ``week`` is written by ``usage_tracker.record_usage`` (``%Y-W%W``) and
+    backfilled onto older records, so this is a plain group by a stored field
+    rather than a date parse per document.
+    """
     cutoff = (date.today() - timedelta(days=days)).isoformat()
     with get_usage_db() as db:
-        records = db.find({"date": {"$gte": cutoff}}).to_list()
-
-    by_week = defaultdict(lambda: {
-        "cost": 0.0, "input_tokens": 0, "output_tokens": 0,
-        "cached_tokens": 0, "requests": 0
-    })
-    for r in records:
-        d = date.fromisoformat(r["date"])
-        week_key = d.strftime("%Y-W%W")
-        by_week[week_key]["cost"] += r.get("cost", 0)
-        by_week[week_key]["input_tokens"] += r.get("input_tokens", 0)
-        by_week[week_key]["output_tokens"] += r.get("output_tokens", 0)
-        by_week[week_key]["cached_tokens"] += r.get("cached_tokens", 0)
-        by_week[week_key]["requests"] += r.get("requests", 0)
-
-    result = []
-    for k, v in sorted(by_week.items()):
-        # Same convention as get_daily_usage: expose non-cached input as
-        # input_tokens and keep the raw total (incl. cached) separate.
-        total = v["input_tokens"]
-        v["input_tokens"] = max(total - v["cached_tokens"], 0)
-        v["total_input_tokens"] = total
-        v["cost"] = round(v["cost"], 6)
-        result.append({"week": k, **v})
-    return result
+        rows = (
+            db.find({"date": {"$gte": cutoff}})
+            .group("week")
+            .agg(*_USAGE_AGG)
+            .sort("week")
+            .to_list()
+        )
+    return [_report_row(r, "week", "week") for r in rows]
 
 
 def get_monthly_summary(days: int = 365) -> list:
     """Aggregate cost by month. Returns [{month, cost, …}, …]."""
     cutoff = (date.today() - timedelta(days=days)).isoformat()
     with get_usage_db() as db:
-        records = db.find({"date": {"$gte": cutoff}}).to_list()
-
-    by_month = defaultdict(lambda: {
-        "cost": 0.0, "input_tokens": 0, "output_tokens": 0,
-        "cached_tokens": 0, "requests": 0
-    })
-    for r in records:
-        month_key = r["date"][:7]  # "YYYY-MM"
-        by_month[month_key]["cost"] += r.get("cost", 0)
-        by_month[month_key]["input_tokens"] += r.get("input_tokens", 0)
-        by_month[month_key]["output_tokens"] += r.get("output_tokens", 0)
-        by_month[month_key]["cached_tokens"] += r.get("cached_tokens", 0)
-        by_month[month_key]["requests"] += r.get("requests", 0)
-
-    result = []
-    for k, v in sorted(by_month.items()):
-        # Same convention as get_daily_usage: expose non-cached input as
-        # input_tokens and keep the raw total (incl. cached) separate.
-        total = v["input_tokens"]
-        v["input_tokens"] = max(total - v["cached_tokens"], 0)
-        v["total_input_tokens"] = total
-        v["cost"] = round(v["cost"], 6)
-        result.append({"month": k, **v})
-    return result
+        rows = (
+            db.find({"date": {"$gte": cutoff}})
+            .group("month")
+            .agg(*_USAGE_AGG)
+            .sort("month")
+            .to_list()
+        )
+    return [_report_row(r, "month", "month") for r in rows]
 
 
 def get_per_model_summary(days: int = 30) -> list:
-    """Cost breakdown by model for the last N days."""
+    """Cost breakdown by model for the last N days.
+
+    The group key coalesces: ``model_display`` falling back to ``model_name``,
+    so a record written before display names existed still lands under a real
+    model instead of a ``None`` bucket. Sorted by total cost, descending; ties
+    keep first-seen order.
+    """
     cutoff = (date.today() - timedelta(days=days)).isoformat()
     with get_usage_db() as db:
-        records = db.find({"date": {"$gte": cutoff}}).to_list()
+        rows = (
+            db.find({"date": {"$gte": cutoff}})
+            .group("model_display", fallbacks=["model_name"])
+            .agg(*_USAGE_AGG)
+            .sort([("sum_cost", True)])
+            .to_list()
+        )
+    return [_report_row(r, "model_display", "model") for r in rows]
 
-    by_model = defaultdict(lambda: {
-        "cost": 0.0, "input_tokens": 0, "output_tokens": 0,
-        "cached_tokens": 0, "requests": 0
-    })
-    for r in records:
-        mn = r.get("model_display", r["model_name"])
-        by_model[mn]["cost"] += r.get("cost", 0)
-        by_model[mn]["input_tokens"] += r.get("input_tokens", 0)
-        by_model[mn]["output_tokens"] += r.get("output_tokens", 0)
-        by_model[mn]["cached_tokens"] += r.get("cached_tokens", 0)
-        by_model[mn]["requests"] += r.get("requests", 0)
 
-    result = []
-    for mn in sorted(by_model.keys(), key=lambda m: by_model[m]["cost"], reverse=True):
-        row = {"model": mn, **by_model[mn]}
-        total = row["input_tokens"]
-        row["input_tokens"] = max(total - row["cached_tokens"], 0)
-        row["total_input_tokens"] = total
-        row["cost"] = round(row["cost"], 6)
-        result.append(row)
+def get_lifetime_summary() -> dict:
+    """Running totals over *every* usage record the proxy has ever logged.
 
-    return result
+    No date filter — a true lifetime figure across the whole collection, folded
+    in the store (``totals()`` is ``group(None)``: one row of sums) instead of
+    fetching the whole collection to add it up here.
+    """
+    with get_usage_db() as db:
+        row = db.find({}).totals(*_USAGE_AGG).first() or {}
+
+    total_input = row.get("sum_input_tokens", 0)
+    cached = row.get("sum_cached_tokens", 0)
+    output = row.get("sum_output_tokens", 0)
+
+    non_cached = max(total_input - cached, 0)
+    total = total_input + output
+
+    def _pct(x):
+        return round(x / total * 100) if total else 0
+
+    return {
+        "total_input_tokens": total_input,
+        "non_cached_input_tokens": non_cached,
+        "cached_tokens": cached,
+        "output_tokens": output,
+        "requests": row.get("sum_requests", 0),
+        "cost": round(row.get("sum_cost", 0.0), 6),
+        "total_tokens": total,
+        "total_input_pct": _pct(total_input),
+        "non_cached_pct": _pct(non_cached),
+        "cached_pct": _pct(cached),
+        "output_pct": _pct(output),
+    }
 
 
 def _row_totals(rows: list) -> dict:
